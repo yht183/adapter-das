@@ -518,7 +518,7 @@ def test_auto_policy_registered_as_default_with_explicit_rollback():
     from hcu_adapter.hcu_config import BACKEND_CATALOG
     assert hcu_env.REGISTRY["HCU_LINEAR_ATTN_GDN_VERIFY"]["default"] == "auto"
     assert set(BACKEND_CATALOG["linear_attn_gdn_verify"]["backends"]) == {
-        "auto", "triton", "aiter", "aiter_hip",
+        "auto", "triton", "aiter", "aiter_hip", "hip",
     }
 
 

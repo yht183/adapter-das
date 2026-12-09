@@ -351,10 +351,12 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
     if not inspect.isfunction(function) or function.__closure__:
         raise RuntimeError("GDN verify: unsupported upstream callable/closure")
     signature = inspect.signature(function)
-    vendor_signature = inspect.signature(vendor)
+    vendor_signature = None if vendor is None else inspect.signature(vendor)
     if not _VERIFY_REQUIRED.issubset(signature.parameters):
         raise RuntimeError("GDN verify: upstream contract changed")
-    if not _VERIFY_REQUIRED.issubset(vendor_signature.parameters):
+    if vendor_signature is not None and not _VERIFY_REQUIRED.issubset(
+        vendor_signature.parameters
+    ):
         raise RuntimeError("GDN verify: AITER verify contract unavailable")
     if _VERIFY_DISPATCH in function.__globals__:
         raise RuntimeError("GDN verify: foreign dispatch binding")
@@ -363,14 +365,24 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
         function.__defaults__, function.__closure__,
     )
     original.__kwdefaults__ = function.__kwdefaults__
-    vendor_names = frozenset(vendor_signature.parameters)
-    known = vendor_names | frozenset(_VERIFY_UNSUPPORTED)
-    if set(signature.parameters) - known:
-        raise RuntimeError("GDN verify: unreviewed upstream parameter")
+    vendor_names = (
+        frozenset() if vendor_signature is None
+        else frozenset(vendor_signature.parameters)
+    )
+    # A vendor face is reviewed against this table; the HIP route replaces the
+    # function itself and re-gates every call, so it has no vendor parameter
+    # set to compare against.
+    if vendor_signature is not None:
+        known = vendor_names | frozenset(_VERIFY_UNSUPPORTED)
+        if set(signature.parameters) - known:
+            raise RuntimeError("GDN verify: unreviewed upstream parameter")
     announced = False
-    declined = False
+    declined = set() if policy == "hip" else False
     device_arches = {}
     device_probe_errors = {}
+    hip = None
+    if policy == "hip":
+        from hcu_adapter import gdn_hip as hip
 
     def dispatch(*args, **kwargs):
         nonlocal announced, declined
@@ -380,6 +392,25 @@ def _bind_target_verify_aiter(function, vendor, torch, *, policy="aiter"):
             return original(*args, **kwargs)
         bound.apply_defaults()
         p = bound.arguments
+        if policy == "hip":
+            # One dispatch answers both faces of this function object: decode
+            # (pool state written back) and target_verify (scratch states, pool
+            # untouched). A decline happens before the kernel writes anything,
+            # so falling back here never follows a partial update.
+            why = []
+            out = hip.dispatch(p, torch, why)
+            if out is not None:
+                if not announced:
+                    LOG.warning("HCU adapter: GDN recurrent delta rule executing "
+                                "HIP (policy=hip)")
+                    announced = True
+                return out
+            reason = why[0] if why else "unknown"
+            if reason not in declined:
+                LOG.warning("HCU adapter: GDN HIP kernel declined this contract "
+                            "(%s); retained upstream triton", reason)
+                declined.add(reason)
+            return original(*args, **kwargs)
         supported = _verify_contract_supported(p, torch)
         base_supported = supported
         auto_supported = None
@@ -472,12 +503,40 @@ def _install_target_verify_aiter():
         LOG.warning("HCU adapter: GDN verify kept upstream by HCU_DISABLE_OPS=gdn_verify", extra={"once_per_service": True})
         return
     mode, source = hcu_env.resolve("HCU_LINEAR_ATTN_GDN_VERIFY")
-    if mode not in ("auto", "triton", "aiter", "aiter_hip"):
-        raise ValueError("HCU_LINEAR_ATTN_GDN_VERIFY must be auto, triton, aiter or aiter_hip")
+    if mode not in ("auto", "triton", "aiter", "aiter_hip", "hip"):
+        raise ValueError("HCU_LINEAR_ATTN_GDN_VERIFY must be auto, triton, aiter, "
+                         "aiter_hip or hip")
     if mode == "triton":
         return
     if mode == "auto" and not _verify_auto_stack_supported():
         LOG.debug("HCU adapter: GDN verify auto kept upstream: stack not qualified")
+        return
+    if mode == "hip":
+        # Replaces both the decode and the target_verify face of the same fla
+        # function object; the kernel re-checks every call and hands anything
+        # it was not compiled for back to the upstream triton kernel.
+        from sglang.kernels.ops.attention.fla import (
+            fused_sigmoid_gating_recurrent as face,
+        )
+        import hcu_adapter.gdn_hip as gdn_hip
+        import torch as _torch
+
+        _bind_target_verify_aiter(
+            face.fused_sigmoid_gating_delta_rule_update, None, _torch, policy="hip"
+        )
+        from hcu_adapter import registry
+
+        registry.register(
+            "linear_attn_gdn_verify", gdn_hip.dispatch,
+            target=("sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent."
+                    "fused_sigmoid_gating_delta_rule_update"),
+            mechanism=registry.MECH_REBIND,
+            detail="policy=hip; GDN decode (T=1) and target_verify (draft chain) "
+                   "on the HIP kernel; gfx936/gfx938, K=V=128, fp32 state, "
+                   "<=8 rows; other contracts keep upstream",
+        )
+        LOG.info("HCU adapter: GDN recurrent HIP route installed "
+                 "(HCU_LINEAR_ATTN_GDN_VERIFY=%s, source=%s)", mode, source)
         return
     try:
         if mode == "aiter_hip":

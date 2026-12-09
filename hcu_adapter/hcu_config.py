@@ -809,6 +809,13 @@ BACKEND_CATALOG = {
                                   "BF16 K=V=128, FP32 state/snapshots, draft4, no fixed batch ceiling. Uses "
                                   "aiter.sglang_fused_sigmoid_gating_delta_rule_update. "
                                   "Unsupported contracts use upstream Triton."},
+            "hip": {"status": "candidate",
+                    "note": "Opt-in gfx936/gfx938 GDN recurrence (gdn_hip.py): replaces both "
+                            "the decode (T=1, pool state written back) and the target_verify "
+                            "(draft chain, scratch states) face of "
+                            "fused_sigmoid_gating_delta_rule_update. BF16 K=V=128, FP32 "
+                            "state, <=8 rows decode / <=4 sequences verify; other contracts "
+                            "keep upstream Triton."},
         },
     },
     "fused_moe": {
